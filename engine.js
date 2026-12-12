@@ -22,11 +22,13 @@ function defaultSettings() {
     targetDate: '2027-03-31',
     cap: [240, 300, 300, 300, 300, 300, 360], // Pazar..Cumartesi, dakika
     focus: 0.9,            // verim oranı (mola/dağılma payı)
-    maxSubjects: 4, maxSources: 4, maxPerSubject: 150, minBlock: 40, maxBlock: 120, reviewShare: 0.4,
+    maxSubjects: 4, maxSources: 4, maxPerSubject: 150, minBlock: 40, maxBlock: 120, reviewShare: 0.3, reviewMin: 3,
     offDays: [], dayCap: {},
+    examStart: { AYT: '2027-02-01' },   // AYT kaynaklarına bu tarihten önce başlanmaz
+    examTarget: { TYT: '2027-01-31' },  // TYT kaynaklarının bitiş hedefi
     deneme: { perMonth: { 4: 2 }, days: [6, 3], tyt: 165, ayt: 180, analysis: 45 },
     intervals: [1, 3, 7, 14, 30],
-    reviewFactors: [0.15, 0.10, 0.08, 0.06, 0.05],
+    reviewFactors: [0.10, 0.07, 0.05, 0.04, 0.03],
   };
 }
 
@@ -47,7 +49,7 @@ function typeFactor(title) {
 }
 function rate(state, src) { // dk / birim (sayfa veya test) — öğrenilmiş
   const sp = state.speed[src.id] || { amt: 0, min: 0 };
-  const K = src.measure === 'page' ? 8 : 3;
+  const K = src.measure === 'page' ? 4 : 2; // düşük ağırlık: ilk gerçek kayıtlar tahmini hızla geçersiz kılar
   return (src.prior * K + sp.min) / (K + sp.amt);
 }
 const unitMpu = (state, src, u) => rate(state, src) * typeFactor(u.title);
@@ -58,14 +60,61 @@ function findUnit(state, unitId) {
 function reviewMinutes(state, src, u, step) {
   const a = unitAmount(u);
   const full = a ? a * unitMpu(state, src, u) : 40;
-  return Math.round(clamp(full * state.settings.reviewFactors[Math.min(step, 4)], 5, 60));
+  return Math.round(clamp(full * state.settings.reviewFactors[Math.min(step, 4)], (state.settings.reviewMin != null ? state.settings.reviewMin : 5), 60));
+}
+
+/* ---------- tekrar kaynağı (örn. TYT Mat tekrarları Acil'den) ---------- */
+const doneOf = (u, doneMap) => doneMap && doneMap[u.id] != null ? doneMap[u.id] : ((u.status === 'done' || u.status === 'review') ? (unitAmount(u) || 0) : (u.done || 0));
+function reviewPool(state, unit) {
+  if (!unit || !unit.reviewVia || !unit.reviewVia.length) return null;
+  const out = []; for (const id of unit.reviewVia) { const f = findUnit(state, id); if (f && unitAmount(f.unit)) out.push(f); }
+  return out.length ? out : null;
+}
+// Tekrar için tekrar kaynağından sıradaki sayfalar: kalan sayfalar kalan tekrar adımlarına eşit bölünür (sayfa atlanmaz).
+function viaChunk(state, unitId, doneMap, stepsLeft) {
+  const f = findUnit(state, unitId); const pool = f && reviewPool(state, f.unit); if (!pool) return null;
+  const rem = pool.reduce((a, p) => a + Math.max(0, unitAmount(p.unit) - doneOf(p.unit, doneMap)), 0);
+  if (rem <= 0) return null;
+  let n = Math.ceil(rem / Math.max(1, stepsLeft)); const via = []; let minutes = 0;
+  for (const p of pool) {
+    if (n <= 0) break;
+    const d = doneOf(p.unit, doneMap), r = unitAmount(p.unit) - d; if (r <= 0) continue;
+    const k = Math.min(r, n);
+    via.push({ srcId: p.src.id, unitId: p.unit.id, from: p.unit.start + d, to: p.unit.start + d + k - 1, amount: k });
+    minutes += k * unitMpu(state, p.src, p.unit); n -= k;
+  }
+  return { via, minutes: Math.max(5, Math.round(minutes)) };
+}
+function applyReviewMap(state, RM, today) {
+  if (!RM || (state.reviewMapV || 0) >= RM.version) return false;
+  state.reviewMapV = RM.version;
+  const rs = state.sources.find(s => s.id === RM.reviewSource); if (!rs) return false;
+  rs.reviewOnly = true;
+  const mapped = [];
+  for (const sid of RM.from) {
+    const src = state.sources.find(s => s.id === sid); if (!src) continue;
+    for (const u of src.units) {
+      const titles = RM.map[u.title]; if (!titles) continue;
+      u.reviewVia = titles.map(t => rs.units.find(x => x.title === t)).filter(Boolean).map(x => x.id);
+      if (u.reviewVia.length) mapped.push(u);
+    }
+  }
+  // Önceden bitmiş ama tekrar döngüsü olmayan konular: Acil sayfaları boşa kalmasın diye günde 2 konu olacak şekilde döngü başlat.
+  let k = 0;
+  for (const u of mapped) {
+    if (u.status !== 'done' || state.reviews.some(r => r.unitId === u.id && !r.done)) continue;
+    const pool = reviewPool(state, u); if (!pool) continue;
+    if (pool.some(p => unitAmount(p.unit) - doneOf(p.unit) > 0)) { startReviewCycle(state, u.id, addDays(today, Math.floor(k / 2) - 1)); k++; }
+  }
+  return true;
 }
 
 /* ---------- durum oluşturma ---------- */
-function initState(seedSources, today) {
+function initState(seedSources, today, reviewMap) {
   const state = { v: 1, settings: defaultSettings(), sources: clone(seedSources), reviews: [], days: {},
     logs: [], speed: {}, denemeler: [], targets: [], meta: { createdAt: today, lastBackup: null } };
   for (const s of state.sources) for (const u of s.units) if (u.status === 'review') startReviewCycle(state, u.id, addDays(today, -1));
+  if (reviewMap) applyReviewMap(state, reviewMap, today);
   return state;
 }
 function startReviewCycle(state, unitId, fromDate, byTask) {
@@ -92,9 +141,14 @@ function denemeOn(settings, d) {
 }
 function targetFor(state, src) {
   const t = state.targets.find(x => x.srcId === src.id) || state.targets.find(x => x.subject === src.subject && !x.srcId);
-  let d = t ? t.date : state.settings.targetDate;
+  const et = state.settings.examTarget || {};
+  let d = t ? t.date : (et[src.exam] || state.settings.targetDate);
   const last = addDays(state.settings.examDate, -1);
   return d > last ? last : d;
+}
+function startFor(state, src) {
+  const es = state.settings.examStart || {};
+  return src.startDate || es[src.exam] || null;
 }
 
 /* ---------- SİMÜLASYON: bütün planların tek kaynağı ---------- */
@@ -110,10 +164,10 @@ function simulate(state, opts) {
   const idxOf = d => clamp(diffDays(from, d), 0, nDays - 1);
 
   const streams = state.sources.map(src => {
-    const units = src.units.filter(u => unitRemaining(u) > 0);
+    const units = src.reviewOnly ? [] : src.units.filter(u => unitRemaining(u) > 0);
     units.sort((a, b) => (b.status === 'doing') - (a.status === 'doing'));
     const queue = units.map(u => ({ u, rem: unitRemaining(u), pos: u.start + (u.done || 0), mpu: unitMpu(state, src, u) }));
-    return { src, queue, remMin: queue.reduce((t, q) => t + q.rem * q.mpu, 0), target: targetFor(state, src),
+    return { src, queue, remMin: queue.reduce((t, q) => t + q.rem * q.mpu, 0), target: targetFor(state, src), start: startFor(state, src),
       entitled: 0, assigned: 0, finish: queue.length ? null : 'done', initRem: 0 };
   });
   for (const s of streams) s.initRem = s.remMin;
@@ -121,6 +175,23 @@ function simulate(state, opts) {
     const f = findUnit(state, r.unitId); return f ? { ...r, minutes: reviewMinutes(state, f.src, f.unit, r.step), srcId: f.src.id } : null;
   }).filter(Boolean);
   const unitFinish = {};
+  // Tekrar kaynağı: simülasyondaki sayfa ilerlemesi ve aynı sayfaları paylaşan tekrar adımlarının sayısı
+  const viaDone = {}, sharers = {};
+  const sharerIds = u => {
+    const key = (u.reviewVia || []).join(',');
+    if (!sharers[key]) { const pool = new Set(u.reviewVia || []), ids = new Set();
+      for (const s of state.sources) for (const x of s.units) if ((x.reviewVia || []).some(id => pool.has(id))) ids.add(x.id);
+      sharers[key] = ids; }
+    return sharers[key];
+  };
+  const stepsLeft = unitId => {
+    const f = findUnit(state, unitId); if (!f) return 1;
+    const ids = sharerIds(f.unit);
+    let n = pending.filter(r => ids.has(r.unitId)).length;
+    for (const s of state.sources) for (const x of s.units) if (ids.has(x.id) && PLANNABLE[x.status] && unitAmount(x) && !unitFinish[x.id]) n += S.intervals.length;
+    return n;
+  };
+  const commitVia = via => { for (const v of via || []) { const f = findUnit(state, v.unitId); if (f) viaDone[v.unitId] = doneOf(f.unit, viaDone) + v.amount; } };
 
   const finishUnit = (s, q, d) => {
     unitFinish[q.u.id] = d;
@@ -159,7 +230,7 @@ function simulate(state, opts) {
       for (const t of opts.locked) {
         if (t.done) continue;
         if (t.kind === 'new') { const s = streams.find(x => x.src.id === t.srcId); if (s) consume(s, t.unitId, t.amount, d); }
-        if (t.kind === 'review') { const k = pending.findIndex(r => r.id === t.reviewId); if (k >= 0) pending.splice(k, 1); }
+        if (t.kind === 'review') { const k = pending.findIndex(r => r.id === t.reviewId); if (k >= 0) pending.splice(k, 1); commitVia(t.via); }
       }
       for (const s of streams) if (!s.finish && s.remMin <= 0 && !s.queue.length) s.finish = d;
       days.push({ date: d, cap: capacity(S, d), tasks: opts.locked, total: opts.locked.reduce((a, t) => a + (t.minutes || 0), 0), locked: true });
@@ -174,13 +245,17 @@ function simulate(state, opts) {
     const due = pending.filter(r => r.due <= d).sort((a, b) => a.due < b.due ? -1 : a.due > b.due ? 1 : a.step - b.step);
     let rUsed = 0; const rLimit = Math.max(cap * S.reviewShare, Math.min(cap, 30));
     for (const r of due) {
-      if (rUsed + r.minutes > rLimit) continue;
-      tasks.push({ kind: 'review', reviewId: r.id, unitId: r.unitId, srcId: r.srcId, step: r.step, minutes: r.minutes, projected: !!r.projected });
-      rUsed += r.minutes; pending.splice(pending.indexOf(r), 1);
+      const ch = viaChunk(state, r.unitId, viaDone, stepsLeft(r.unitId));
+      const rm = ch ? ch.minutes : r.minutes;
+      if (rUsed + rm > rLimit) continue;
+      const task = { kind: 'review', reviewId: r.id, unitId: r.unitId, srcId: r.srcId, step: r.step, minutes: rm, projected: !!r.projected };
+      if (ch) { task.via = ch.via; commitVia(ch.via); }
+      tasks.push(task);
+      rUsed += rm; pending.splice(pending.indexOf(r), 1);
     }
     cap -= rUsed;
     // 2) yeni konu: hedef tarihe göre aciliyet ağırlıklı adil paylaştırma
-    const active = streams.filter(s => s.remMin > 0);
+    const active = streams.filter(s => s.remMin > 0 && (!s.start || d >= s.start));
     if (cap > 0 && active.length) {
       let sumP = 0;
       for (const s of active) { const ti = idxOf(s.target); const av = Math.max(1, cum[Math.max(ti, i) + 1] - cum[i]); s.p = s.remMin / av; sumP += s.p; }
@@ -284,6 +359,18 @@ function completeTask(state, date, taskId, input) {
       }
     }
     Object.assign(log, { srcId: t.srcId, unitId: t.unitId, subject: f ? f.src.subject : '' });
+    if (t.via && t.via.length) { // tekrar, tekrar kaynağının sayfalarından yapıldı: oradaki ilerlemeyi işle
+      undo.via = []; let amt = 0, vsrc = null, tf = 1;
+      for (const v of t.via) {
+        const fv = findUnit(state, v.unitId); if (!fv) continue;
+        undo.via.push({ unitId: v.unitId, done: fv.unit.done, status: fv.unit.status, doneDate: fv.unit.doneDate });
+        const a = unitAmount(fv.unit) || 0;
+        fv.unit.done = Math.min(a, doneOf(fv.unit) + v.amount);
+        if (fv.unit.done >= a) { fv.unit.status = 'done'; fv.unit.doneDate = date; } else if (fv.unit.done > 0) fv.unit.status = 'doing';
+        amt += v.amount; vsrc = fv.src; tf = typeFactor(fv.unit.title);
+      }
+      if (vsrc) { updateSpeed(state, vsrc, amt, minutes / tf); log.viaSrcId = vsrc.id; log.amount = amt; }
+    }
   } else if (t.kind === 'deneme') {
     const rec = { id: uid('d'), taskId, date, type: input.type || t.type, net: input.net !== '' && input.net != null ? +input.net : null, minutes };
     state.denemeler.push(rec);
@@ -305,6 +392,11 @@ function undoTask(state, date, taskId) {
   if (t.kind === 'review' && u.reviews) {
     const unitId = t.unitId;
     state.reviews = state.reviews.filter(r => r.unitId !== unitId).concat(u.reviews);
+  }
+  if (t.kind === 'review' && u.via) for (const v of u.via) {
+    const fv = findUnit(state, v.unitId); if (!fv) continue;
+    fv.unit.done = v.done; fv.unit.status = v.status;
+    if (v.doneDate === undefined) delete fv.unit.doneDate; else fv.unit.doneDate = v.doneDate;
   }
   if (t.kind === 'deneme') state.denemeler = state.denemeler.filter(d => d.taskId !== taskId);
   if (u.speed) state.speed = u.speed;
@@ -366,7 +458,7 @@ function targetsReport(state, sim) {
   return { rows, totRem, availToTarget, availToExam, ratio: availToTarget ? totRem / availToTarget : Infinity, allFinish };
 }
 
-const Engine = { DAY, parseD, fmtD, addDays, diffDays, weekday, localToday, uid, clone, clamp,
+const Engine = { startFor, applyReviewMap, viaChunk, reviewPool, DAY, parseD, fmtD, addDays, diffDays, weekday, localToday, uid, clone, clamp,
   defaultSettings, initState, unitAmount, unitRemaining, typeFactor, rate, unitMpu, findUnit, reviewMinutes,
   startReviewCycle, capacity, denemeOn, targetFor, simulate, buildToday, replanToday, ensureToday, forecast,
   completeTask, undoTask, endDay, updateSpeed, issues, sourceProgress, targetsReport, PLANNABLE };

@@ -30,25 +30,119 @@ function migrate(s) {
   s.settings.dayCap = s.settings.dayCap || {};
   ['reviews', 'logs', 'denemeler', 'targets'].forEach(k => { if (!Array.isArray(s[k])) s[k] = []; });
   s.speed = s.speed || {}; s.meta = s.meta || {};
+  s.settings.examStart = s.settings.examStart || {}; s.settings.examTarget = s.settings.examTarget || {};
+  let changed = E.applyReviewMap(s, window.YKSData.REVIEW_MAP, today());
+  if ((s.planV || 0) < 2) { // TYT Ocak sonu, AYT Şubat'ta başlar, Geometri Mayıs başına kadar
+    s.planV = 2;
+    if (!s.targets.some(t => t.srcId === 'geo') && s.sources.some(x => x.id === 'geo')) s.targets.push({ srcId: 'geo', date: '2027-05-01' });
+    changed = true;
+  }
+  if (s.planV < 3) { // tekrar yükünü azalt: pay %30, daha kısa tekrarlar
+    s.planV = 3;
+    Object.assign(s.settings, { reviewShare: 0.3, reviewMin: 3, reviewFactors: [0.10, 0.07, 0.05, 0.04, 0.03] });
+    changed = true;
+  }
+  if (changed) { const d = s.days[today()]; if (d && !d.closed) E.replanToday(s, today()); }
   return s;
 }
 function load() {
   try { const raw = localStorage.getItem(KEY); if (raw) { const s = JSON.parse(raw); if (valid(s)) return migrate(s); } } catch (e) { console.error(e); }
-  return E.initState(window.YKSData.seedSources(), today());
+  return migrate(E.initState(window.YKSData.seedSources(), today(), window.YKSData.REVIEW_MAP));
 }
-function save() {
+// user=false: uygulamanın kendi yaptığı değişiklik (gün planı oluşturma, taşıma). Bunlar eşitlemede "yeni veri" sayılmaz.
+function save(user) {
   simCache = null;
+  if (user !== false) { state.meta.updatedAt = Date.now(); Sync.markDirty(); }
   try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { toast('Kaydedilemedi: depolama dolu olabilir. Yedek alın.'); }
 }
 function snapshots() { try { return JSON.parse(localStorage.getItem(SNAP) || '[]'); } catch (e) { return []; } }
-function snapshot() {
+function snapshot(force, dataStr) {
   let arr = snapshots();
-  if (arr.length && arr[0].date === today()) return;
-  arr.unshift({ date: today(), at: Date.now(), data: JSON.stringify(state) });
+  if (!force && arr.length && arr[0].date === today()) return;
+  arr.unshift({ date: today(), at: Date.now(), data: dataStr || JSON.stringify(state) });
   arr = arr.slice(0, 5);
   try { localStorage.setItem(SNAP, JSON.stringify(arr)); } catch (e) { try { localStorage.setItem(SNAP, JSON.stringify(arr.slice(0, 2))); } catch (e2) { /* yer yok */ } }
 }
 const sim = () => simCache || (simCache = E.forecast(state, today()));
+
+/* ---------- cihazlar arası eşitleme: GitHub hesabındaki gizli bir Gist dosyası ----------
+   Token sadece bu cihazda (localStorage) durur; yedek dosyalarına ve buluta yazılmaz. */
+const Sync = (() => {
+  const CFG = 'yks-asistan-sync', FILE = 'yks-asistani.json', API = 'https://api.github.com';
+  let cfg = {}; try { cfg = JSON.parse(localStorage.getItem(CFG) || '{}'); } catch (e) { cfg = {}; }
+  if (!cfg.device) cfg.device = Math.random().toString(36).slice(2, 10);
+  let dirty = !!cfg.dirty, busy = false, timer = null;
+  const persist = () => { cfg.dirty = dirty; try { localStorage.setItem(CFG, JSON.stringify(cfg)); } catch (e) { /* yer yok */ } };
+  const on = () => !!(cfg.token && cfg.gistId);
+  async function gh(path, opts) {
+    opts = opts || {};
+    const r = await fetch(API + path, { method: opts.method || 'GET', cache: 'no-store', body: opts.body,
+      headers: Object.assign({ Authorization: 'Bearer ' + cfg.token, Accept: 'application/vnd.github+json' }, opts.body ? { 'Content-Type': 'application/json' } : {}) });
+    if (!r.ok) { const e = new Error('GitHub ' + r.status); e.status = r.status; throw e; }
+    return r.json();
+  }
+  const payload = () => JSON.stringify({ app: 'yks-asistani', updatedAt: state.meta.updatedAt || 0, device: cfg.device, state });
+  async function readRemote() {
+    const g = await gh('/gists/' + cfg.gistId);
+    const f = g.files && g.files[FILE]; if (!f) return null;
+    const txt = f.truncated ? await (await fetch(f.raw_url, { cache: 'no-store' })).text() : f.content;
+    const obj = JSON.parse(txt);
+    return obj && obj.state && valid(obj.state) ? obj : null;
+  }
+  async function writeRemote() {
+    await gh('/gists/' + cfg.gistId, { method: 'PATCH', body: JSON.stringify({ files: { [FILE]: { content: payload() } } }) });
+    cfg.lastRemote = state.meta.updatedAt || 0;
+  }
+  function adopt(rem) {
+    stopTimer(); state = migrate(rem.state); state.timer = null; E.ensureToday(state, today());
+    cfg.lastRemote = rem.updatedAt || 0; save(false); render();
+  }
+  const errText = e => e.status === 401 ? 'Token geçersiz veya süresi dolmuş' : e.status === 404 ? 'Eşitleme dosyası bulunamadı' : e.status === 403 ? 'GitHub erişimi reddetti (token izni: gist)' : (navigator.onLine ? 'Bağlantı hatası' : 'İnternet yok – bağlanınca eşitlenecek');
+  async function syncNow(manual) {
+    if (!on() || busy) return;
+    if (!navigator.onLine) { cfg.err = errText({}); cfg.offline = true; persist(); renderNav(); return; }
+    busy = true;
+    try {
+      const rem = await readRemote();
+      const rU = rem ? rem.updatedAt || 0 : 0;
+      if (rem && rU > (cfg.lastRemote || 0)) { // diğer cihazda değişiklik var
+        if (dirty && (state.meta.updatedAt || 0) > rU) { snapshot(true, JSON.stringify(rem.state)); await writeRemote(); toast('İki cihazda da değişiklik vardı: bu cihazdaki daha yeni olan kaydedildi, diğeri yerel yedeklere kondu'); }
+        else { if (dirty) { snapshot(true); toast('Diğer cihazdaki daha yeni veri alındı; bu cihazın önceki hali yerel yedeklere kondu'); } else if (manual) toast('Diğer cihazdaki değişiklikler alındı'); adopt(rem); }
+      } else if (dirty || !rem) { await writeRemote(); if (manual) toast('Eşitlendi'); }
+      else if (manual) toast('Zaten güncel');
+      dirty = false; cfg.lastAt = Date.now(); cfg.err = null; cfg.offline = false;
+    } catch (e) { console.warn(e); cfg.err = errText(e); cfg.offline = !navigator.onLine; if (manual) toast('Eşitlenemedi: ' + cfg.err); }
+    finally { busy = false; persist(); renderNav(); if (view === 'settings' && $('#modal').hidden) render(); }
+  }
+  async function connect(token) {
+    cfg.token = token.trim(); cfg.gistId = null; cfg.lastRemote = 0;
+    let found = null;
+    for (let page = 1; page <= 10 && !found; page++) {
+      const list = await gh('/gists?per_page=100&page=' + page);
+      found = list.find(g => g.files && g.files[FILE]);
+      if (list.length < 100) break;
+    }
+    if (found) {
+      cfg.gistId = found.id; persist();
+      const rem = await readRemote();
+      return rem; // var olan bulut verisi: hangisinin kullanılacağını kullanıcı seçer
+    }
+    const g = await gh('/gists', { method: 'POST', body: JSON.stringify({ description: 'YKS Asistanı eşitleme verisi (elle düzenlemeyin)', public: false, files: { [FILE]: { content: payload() } } }) });
+    cfg.gistId = g.id; cfg.lastRemote = state.meta.updatedAt || 0; dirty = false; cfg.lastAt = Date.now(); cfg.err = null; persist();
+    return null;
+  }
+  return {
+    on, cfg: () => cfg, connect, syncNow, adopt, writeRemote: async () => { await writeRemote(); dirty = false; cfg.lastAt = Date.now(); cfg.err = null; persist(); },
+    markDirty() { if (!on()) return; dirty = true; persist(); clearTimeout(timer); timer = setTimeout(() => syncNow(false), 2500); },
+    disconnect() { cfg = { device: cfg.device }; dirty = false; persist(); },
+    status() {
+      if (!on()) return null;
+      if (cfg.err) return { bad: !cfg.offline, text: cfg.err };
+      if (dirty) return { text: 'Eşitlenmeyi bekliyor' };
+      return { text: cfg.lastAt ? 'Eşitlendi ' + new Date(cfg.lastAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }) : 'Bağlı' };
+    },
+  };
+})();
 
 /* ---------- genel UI ---------- */
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), 2600); }
@@ -81,6 +175,11 @@ function taskInfo(t) {
   if (t.kind === 'deneme') return { color: col('Deneme'), title: `${t.type} Denemesi`, sub: `Deneme ${t.type === 'TYT' ? state.settings.deneme.tyt : state.settings.deneme.ayt} dk + analiz ${state.settings.deneme.analysis} dk`, subject: 'Deneme' };
   const f = E.findUnit(state, t.unitId);
   if (!f) return { color: '#64748b', title: 'Silinmiş konu', sub: '', subject: '' };
+  if (t.kind === 'review' && t.via && t.via.length) {
+    const vs = (E.findUnit(state, t.via[0].unitId) || {}).src;
+    const where = t.via.map(v => { const fv = E.findUnit(state, v.unitId); return (fv ? fv.unit.title + ' ' : '') + (vs ? rangeText(vs, v.from, v.to) : ''); }).join(' + ');
+    return { color: col(f.src.subject), title: `Tekrar ${t.step + 1}/5 · ${f.unit.title}`, sub: `${vs ? vs.name : ''}: ${where}`, subject: f.src.subject };
+  }
   if (t.kind === 'review') return { color: col(f.src.subject), title: `Tekrar ${t.step + 1}/5 · ${f.unit.title}`, sub: `${f.src.name} · ${state.settings.intervals[t.step]}. gün tekrarı`, subject: f.src.subject };
   return { color: col(f.src.subject), title: f.unit.title, sub: `${f.src.name}${f.unit.section ? ' · ' + f.unit.section : ''} · ${rangeText(f.src, t.from, t.to)}`, subject: f.src.subject };
 }
@@ -108,15 +207,21 @@ function groupTasks(tasks, opts) {
 /* ---------- hesaplanan uyarılar ---------- */
 function behindInfo() {
   const s = sim(), S = state.settings;
-  const short = Object.values(s.atTarget || {}).reduce((a, b) => a + b, 0);
-  const daysToT = Math.max(1, E.diffDays(today(), S.targetDate) + 1);
-  return { short, extra: Math.ceil(short / daysToT / S.focus), daysToT };
+  // Her kaynağın kendi hedef tarihinde kalan işi, o tarihe kadarki günlere bölünür
+  let short = 0, perDay = 0; const late = [];
+  for (const src of state.sources) {
+    const left = (s.atTarget || {})[src.id] || 0; if (!left) continue;
+    const tg = E.targetFor(state, src);
+    short += left; perDay += left / Math.max(1, E.diffDays(today(), tg) + 1);
+    late.push(src.name + ' (' + fmtShort(tg) + ')');
+  }
+  return { short, extra: Math.ceil(perDay / S.focus), late };
 }
 
 /* ---------- GÖRÜNÜMLER ---------- */
 const NAV = [['today', 'Bugün', '☀️'], ['calendar', 'Takvim', '🗓️'], ['topics', 'Konular', '📚'], ['sources', 'Kaynaklar', '📖'], ['targets', 'Hedefler', '🎯'], ['stats', 'İstatistik', '📊'], ['settings', 'Ayarlar', '⚙️']];
 function renderNav() {
-  $('#nav').innerHTML = `<div class="brand">YKS Asistanı<small>Sınava ${Math.max(0, E.diffDays(today(), state.settings.examDate))} gün</small></div>` +
+  $('#nav').innerHTML = `<div class="brand">YKS Asistanı<small>Sınava ${Math.max(0, E.diffDays(today(), state.settings.examDate))} gün</small>${(() => { const st = Sync.status(); return st ? `<small style="color:${st.bad ? 'var(--bad)' : 'var(--ok)'}">☁ ${esc(st.text)}</small>` : ''; })()}</div>` +
     NAV.map(([k, l, ic]) => `<button class="${view === k ? 'on' : ''}" data-act="nav" data-v="${k}"><span class="ic">${ic}</span>${l}</button>`).join('');
 }
 function render() {
@@ -135,7 +240,8 @@ function vToday() {
   const iss = E.issues(state);
   if (iss.length) alerts.push(`<div class="alert warn"><span class="grow"><b>${iss.length}</b> konuda eksik/belirsiz bilgi var (bitiş sayfası, durum). Uydurulmadı; senin girmen gerekiyor.</span><button class="btn sm" data-act="issues">Gözden geçir</button></div>`);
   const bi = behindInfo();
-  if (bi.short > 0) alerts.push(`<div class="alert bad"><span class="grow">Bu kapasiteyle konu bitiş hedefine (${fmtDate(S.targetDate)}) <b>${fmtMin(bi.short)}</b> eksik kalıyor. Yetişmek için günde yaklaşık <b>+${fmtMin(bi.extra)}</b> gerekiyor.</span><button class="btn sm" data-act="nav" data-v="targets">Hedefler</button></div>`);
+  if (bi.short > 0) alerts.push(`<div class="alert bad"><span class="grow">Bu kapasiteyle hedef tarihlerde toplam <b>${fmtMin(bi.short)}</b> iş kalıyor (${esc(bi.late.slice(0, 3).join(', '))}${bi.late.length > 3 ? ' +' + (bi.late.length - 3) : ''}). Yetişmek için günde yaklaşık <b>+${fmtMin(bi.extra)}</b> gerekiyor.</span><button class="btn sm" data-act="nav" data-v="targets">Hedefler</button></div>`);
+  const sst = Sync.status(); if (sst && sst.bad) alerts.push(`<div class="alert bad"><span class="grow">☁ Eşitleme: ${esc(sst.text)}</span><button class="btn sm" data-act="nav" data-v="settings">Ayarlar</button></div>`);
   const lb = state.meta.lastBackup;
   if (!lb || E.diffDays(lb.slice(0, 10), t) >= 7) alerts.push(`<div class="alert info"><span class="grow">${lb ? 'Son yedek ' + fmtDate(lb.slice(0, 10)) : 'Henüz yedek alınmadı'}. Cihaz değiştirmek ve veri kaybetmemek için yedek al.</span><button class="btn sm" data-act="exportData">Yedek al</button></div>`);
   let body;
@@ -275,8 +381,8 @@ function vSources() {
     const unit = src.measure === 'page' ? 'sayfa' : 'test';
     return `<div class="card" data-act="openSrc" data-id="${src.id}" style="cursor:pointer"><div class="row between"><div class="grow"><b>${esc(src.name)}</b></div><span class="chip mute">${src.exam}</span></div>
       <div class="prog" style="margin:10px 0"><i style="width:${p.pct * 100}%;background:${col(src.subject)}"></i></div>
-      <div class="m" style="color:var(--mute);font-size:13.5px">%${Math.round(p.pct * 100)} · kalan ${remAmt} ${unit} (~${fmtMin(s.remaining[src.id])})${p.unknown ? ` · <span style="color:var(--bad)">${p.unknown} konu bilgi eksik</span>` : ''}<br>
-      Hız: ${E.rate(state, src).toFixed(1)} dk/${unit} ${sp && sp.n ? `(öğrenildi, ${sp.n} kayıt)` : '(başlangıç tahmini)'} · Bitiş: ${s.finish[src.id] ? fmtDate(s.finish[src.id]) : (s.remaining[src.id] ? 'sınava yetişmiyor' : 'tamam')}</div></div>`;
+      <div class="m" style="color:var(--mute);font-size:13.5px">%${Math.round(p.pct * 100)} · kalan ${remAmt} ${unit}${src.reviewOnly ? '' : ` (~${fmtMin(s.remaining[src.id])})`}${p.unknown ? ` · <span style="color:var(--bad)">${p.unknown} konu bilgi eksik</span>` : ''}<br>
+      Hız: ${E.rate(state, src).toFixed(1)} dk/${unit} ${sp && sp.n ? `(öğrenildi, ${sp.n} kayıt)` : '(başlangıç tahmini)'} · ${src.reviewOnly ? '<b>Tekrar kaynağı:</b> TYT Matematik tekrarlarıyla ilerler' : 'Bitiş: ' + (s.finish[src.id] ? fmtDate(s.finish[src.id]) : (s.remaining[src.id] ? 'sınava yetişmiyor' : 'tamam'))}</div></div>`;
   }).join('');
   return `<div class="row between"><div><h1>Kaynaklar</h1><p class="sub">Kitaplar, bölümler, sayfa aralıkları ve öğrenilen hızlar.</p></div><button class="btn pri" data-act="addSource">+ Kaynak ekle</button></div><div class="grid g2">${cards}</div>`;
 }
@@ -294,11 +400,18 @@ function sourceForm(src) {
     <label class="f">Sınav<select id="s_exam">${['TYT', 'AYT', 'TYT+AYT'].map(x => `<option ${src.exam === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
     <label class="f">Ders<input id="s_subject" list="subjList" value="${esc(src.subject)}"><datalist id="subjList">${SUBJECTS.map(x => `<option>${x}</option>`).join('')}</datalist></label>
     <label class="f">Ölçü birimi<select id="s_measure"><option value="page" ${src.measure === 'page' ? 'selected' : ''}>Sayfa</option><option value="test" ${src.measure === 'test' ? 'selected' : ''}>Test</option></select></label>
-    <label class="f">Başlangıç hız tahmini (dk/birim)<input id="s_prior" type="number" step="0.5" min="0.5" value="${src.prior}"></label></div>
+    <label class="f">Başlangıç hız tahmini (dk/birim)<input id="s_prior" type="number" step="0.5" min="0.5" value="${src.prior}"></label>
+    ${src.measure === 'page' && (src.units || []).some(u => u.tests && E.unitAmount(u)) ? `<label class="f">…veya 1 test kaç dakika sürüyor?<input id="s_tmin" type="number" min="1" placeholder="örn. 35"></label>` : ''}</div>
     <p class="m" style="color:var(--mute)">Hız tahmini sadece ilk kayıtlara kadar kullanılır; tamamladığın her görevle uygulama gerçek hızını öğrenir.</p>`;
 }
-function readSourceForm() {
-  const name = val('s_name').trim(), subject = val('s_subject').trim(), prior = num(val('s_prior'), NaN);
+function readSourceForm(src) {
+  const name = val('s_name').trim(), subject = val('s_subject').trim();
+  let prior = num(val('s_prior'), NaN);
+  const tmin = num(val('s_tmin'), NaN);
+  if (src && tmin > 0) { // test süresinden sayfa süresi: bu kitaptaki toplam test / toplam sayfa oranıyla
+    let tests = 0, pages = 0; for (const u of src.units) { const a = E.unitAmount(u); if (u.tests && a) { tests += u.tests; pages += a; } }
+    if (pages) prior = Math.round(tmin * tests / pages * 10) / 10;
+  }
   if (!name || !subject || !(prior > 0)) { toast('Ad, ders ve geçerli bir hız tahmini gerekli'); return null; }
   return { name, subject, exam: val('s_exam'), measure: val('s_measure'), prior };
 }
@@ -354,7 +467,8 @@ function editUnit(id) {
   const f = E.findUnit(state, id); if (!f) return;
   const { src, unit } = f;
   const pend = state.reviews.filter(r => r.unitId === id && !r.done);
-  modal(unit.title, unitForm(src, unit) + (pend.length ? `<p class="m" style="color:var(--mute)">Bekleyen tekrarlar: ${pend.map(r => fmtShort(r.due)).join(', ')}</p>` : ''), [
+  const via = (unit.reviewVia || []).map(x => E.findUnit(state, x)).filter(Boolean).map(x => esc(x.src.name + ' – ' + x.unit.title));
+  modal(unit.title, unitForm(src, unit) + (via.length ? `<p class="m" style="color:var(--mute)">Tekrarları şuradan yapılır: ${via.join(', ')}</p>` : '') + (pend.length ? `<p class="m" style="color:var(--mute)">Bekleyen tekrarlar: ${pend.map(r => fmtShort(r.due)).join(', ')}</p>` : ''), [
     { label: 'Sil', cls: 'danger', fn: () => confirmBox('Konuyu sil', `"${esc(unit.title)}" silinsin mi? Bu konuya ait tekrarlar da silinir.`, 'Sil', () => {
       src.units = src.units.filter(u => u.id !== id); state.reviews = state.reviews.filter(r => r.unitId !== id); afterDataChange('Konu silindi');
     }, true) },
@@ -368,7 +482,7 @@ function vTargets() {
   const finishTxt = rep.allFinish === 'never' ? 'sınava yetişmiyor' : (rep.allFinish ? fmtDate(rep.allFinish) : (allDone ? 'tamamlandı' : '—'));
   const rows = rep.rows.map(r => {
     const tgt = state.targets.find(x => x.srcId === r.src.id);
-    const status = !r.remMin ? (r.unknown ? '<span class="chip warn">Bilgi eksik</span>' : '<span class="chip ok">Tamam</span>') : r.onTrack ? '<span class="chip ok">Yetişiyor</span>' : '<span class="chip bad">Gecikiyor</span>';
+    const status = r.src.reviewOnly ? '<span class="chip">Tekrar kaynağı</span>' : !r.remMin ? (r.unknown ? '<span class="chip warn">Bilgi eksik</span>' : '<span class="chip ok">Tamam</span>') : r.onTrack ? '<span class="chip ok">Yetişiyor</span>' : '<span class="chip bad">Gecikiyor</span>';
     return `<tr><td><span class="dot" style="background:${col(r.src.subject)}"></span> ${esc(r.src.name)}${r.unknown ? ` <span class="chip bad">${r.unknown} eksik</span>` : ''}</td><td class="num">%${Math.round(r.pct * 100)}</td>
       <td class="num">${r.remAmt} ${r.src.measure === 'page' ? 'sf' : 'test'}</td><td class="num">${hrs(r.remMin)}</td>
       <td><input type="date" value="${r.target}" data-change="srcTarget" data-id="${r.src.id}" style="min-width:150px">${tgt ? `<button class="icon-btn" data-act="clearTarget" data-id="${r.src.id}" title="Genel hedefe dön">↺</button>` : ''}</td>
@@ -440,7 +554,10 @@ function vSettings() {
   <div class="card"><h2 style="margin-bottom:12px">Sınav ve hedef</h2><div class="form">
     <label class="f">YKS tarihi<input id="st_exam" type="date" value="${S.examDate}"></label>
     <label class="f row" style="flex-direction:row;gap:10px;align-items:center;margin-top:22px"><input id="st_examok" type="checkbox" ${S.examDateConfirmed ? 'checked' : ''}> Tarih ÖSYM'den doğrulandı</label>
-    <label class="f">Genel konu bitirme hedefi<input id="st_target" type="date" value="${S.targetDate}"></label></div></div>
+    <label class="f">TYT konuları bitiş hedefi<input id="st_tyt" type="date" value="${S.examTarget.TYT || ''}"></label>
+    <label class="f">AYT konularına başlama<input id="st_ayts" type="date" value="${S.examStart.AYT || ''}"></label>
+    <label class="f">Genel hedef (AYT ve diğerleri)<input id="st_target" type="date" value="${S.targetDate}"></label></div>
+    <p class="m" style="color:var(--mute);margin:8px 0 0">Kaynağa özel hedefler (örn. Geometri) Hedefler ekranından değiştirilir. Boş bırakılan alan kullanılmaz.</p></div>
   <div class="card"><h2 style="margin-bottom:4px">Günlük kapasite (dakika)</h2><p class="m" style="color:var(--mute);margin:0 0 12px">Masada geçireceğin toplam süre. Verim oranı mola/dağılma payını düşer.</p><div class="form">
     ${[1, 2, 3, 4, 5, 6, 0].map(w => `<label class="f">${WD[w]}<input id="cap${w}" type="number" min="0" step="10" value="${S.cap[w]}"></label>`).join('')}
     <label class="f">Verim oranı (%)<input id="st_focus" type="number" min="30" max="100" value="${Math.round(S.focus * 100)}"></label></div>
@@ -452,6 +569,7 @@ function vSettings() {
     <label class="f">En kısa blok (dk)<input id="st_minb" type="number" min="10" step="5" value="${S.minBlock}"></label>
     <label class="f">En uzun blok (dk)<input id="st_maxb" type="number" min="30" step="10" value="${S.maxBlock}"></label>
     <label class="f">Tekrarlara ayrılacak en fazla pay (%)<input id="st_rshare" type="number" min="10" max="80" value="${Math.round(S.reviewShare * 100)}"></label>
+    <label class="f">Bir tekrarın en kısa süresi (dk)<input id="st_rmin" type="number" min="1" max="30" value="${S.reviewMin != null ? S.reviewMin : 5}"></label>
     <label class="f" style="grid-column:1/-1">Aralıklı tekrar günleri<input id="st_int" value="${S.intervals.join(', ')}"></label></div></div>
   <div class="card"><h2 style="margin-bottom:4px">Denemeler</h2><p class="m" style="color:var(--mute);margin:0 0 12px">Ay başına haftalık deneme sayısı. Nisan varsayılan olarak haftada 2.</p><div class="form">
     ${mOrder.map(m => `<label class="f">${MONTHS[m - 1]}<input id="dm${m}" type="number" min="0" max="3" value="${D.perMonth[m] || 0}"></label>`).join('')}</div>
@@ -461,10 +579,30 @@ function vSettings() {
     <div class="row" style="margin-bottom:10px">${S.offDays.filter(d => d >= today()).map(d => `<span class="chip">${fmtDate(d)} <button class="icon-btn" style="width:26px;height:26px" data-act="delOff" data-d="${d}">✕</button></span>`).join('') || '<span class="m" style="color:var(--mute)">Yok</span>'}</div>
     <div class="row"><input id="offd" type="date" style="width:auto" min="${today()}"><button class="btn" data-act="addOff">İzin günü ekle</button></div></div>
   <div class="row" style="justify-content:flex-end;margin-bottom:20px"><button class="btn big pri" data-act="saveSettings">Ayarları kaydet ve yeniden planla</button></div>
+  ${syncCard()}
   <div class="card"><h2 style="margin-bottom:6px">Yedekleme ve geri yükleme</h2><p class="m" style="color:var(--mute);margin:0 0 12px">Veriler bu cihazda kalıcı saklanır ve internetsiz çalışır. PC ↔ tablet aktarımı için yedeği indir, diğer cihazda geri yükle.${state.meta.lastBackup ? ' Son yedek: ' + fmtDate(state.meta.lastBackup.slice(0, 10)) : ''}</p>
     <div class="row"><button class="btn pri" data-act="exportData">⬇ Yedeği indir (.json)</button><button class="btn" data-act="importData">⬆ Yedekten geri yükle</button>${deferredInstall ? '<button class="btn" data-act="install">📲 Uygulamayı yükle</button>' : ''}</div>
-    <h3 style="margin-top:16px">Otomatik günlük yerel yedekler</h3>${snaps.map((s, i) => `<div class="row between unit"><span>${fmtDate(s.date)}</span><button class="btn sm" data-act="restoreSnap" data-i="${i}">Bu yedeğe dön</button></div>`).join('') || '<p class="m" style="color:var(--mute)">Henüz yok.</p>'}
+    <h3 style="margin-top:16px">Otomatik günlük yerel yedekler</h3>${snaps.map((s, i) => `<div class="row between unit"><span>${fmtDate(s.date)} ${s.at ? new Date(s.at).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }) : ''}</span><button class="btn sm" data-act="restoreSnap" data-i="${i}">Bu yedeğe dön</button></div>`).join('') || '<p class="m" style="color:var(--mute)">Henüz yok.</p>'}
     <div class="row" style="margin-top:14px"><button class="btn danger" data-act="resetAll">Bütün verileri sıfırla</button></div></div>`;
+}
+
+function syncCard() {
+  const st = Sync.status();
+  if (st) return `<div class="card"><h2 style="margin-bottom:6px">Cihazlar arası otomatik eşitleme</h2>
+    <p class="m" style="margin:0 0 12px;color:${st.bad ? 'var(--bad)' : 'var(--ok)'}">☁ ${esc(st.text)}</p>
+    <p class="m" style="color:var(--mute);margin:0 0 12px">Bu cihaz bağlı. Yaptığın her işlem birkaç saniye içinde buluta yazılır; diğer cihazlar açıldığında ve her dakika yeni veriyi alır. İnternet yokken çalışmaya devam eder, bağlanınca eşitler.</p>
+    <div class="row"><button class="btn pri" data-act="syncNow">↻ Şimdi eşitle</button><button class="btn danger" data-act="syncOff">Bu cihazın bağlantısını kes</button></div></div>`;
+  return `<div class="card"><h2 style="margin-bottom:6px">Cihazlar arası otomatik eşitleme</h2>
+    <p class="m" style="color:var(--mute);margin:0 0 10px">Bilgisayar, tablet ve telefon aynı veriyi kullanır. Veri, GitHub hesabında gizli bir dosyada (Gist) saklanır. Her cihazda bir kez aynı token'ı girmen yeterli.</p>
+    <details style="margin-bottom:12px"><summary style="cursor:pointer;font-weight:650">Token nasıl alınır? (bir kez, 1 dakika)</summary>
+      <ol class="m" style="color:var(--mute);padding-left:20px;line-height:1.7">
+        <li>github.com → sağ üstte profil resmi → <b>Settings</b></li>
+        <li>Sol menüde en altta <b>Developer settings</b> → <b>Personal access tokens</b> → <b>Tokens (classic)</b></li>
+        <li><b>Generate new token</b> → <b>Generate new token (classic)</b></li>
+        <li>Note: <i>YKS</i> · Expiration: <b>No expiration</b> · İzinlerden sadece <b>gist</b> kutusunu işaretle</li>
+        <li>En altta <b>Generate token</b> → çıkan <b>ghp_…</b> ile başlayan kodu kopyala ve aşağıya yapıştır</li>
+      </ol><p class="m" style="color:var(--mute)">Token sadece bu cihazda saklanır, yedek dosyalarına yazılmaz. Sadece gist izni olduğu için hesabındaki başka hiçbir şeye erişemez.</p></details>
+    <div class="row"><input id="sync_tok" type="password" autocomplete="off" placeholder="ghp_…" class="grow" style="max-width:380px"><button class="btn pri" data-act="syncConnect">Bağlan</button></div></div>`;
 }
 
 /* ---------- eylemler ---------- */
@@ -490,6 +628,25 @@ function importText(text) {
   });
 }
 const A = {
+  syncConnect: async (d, el) => {
+    const tok = val('sync_tok').trim();
+    if (tok.length < 20) return toast('Token eksik görünüyor');
+    el.disabled = true; el.textContent = 'Bağlanıyor…';
+    try {
+      const rem = await Sync.connect(tok);
+      if (!rem) { toast('Bağlandı: bu cihazdaki veri buluta yazıldı'); render(); return; }
+      const when = rem.updatedAt ? new Date(rem.updatedAt).toLocaleString('tr-TR') : 'bilinmeyen tarih';
+      modal('Bulutta veri bulundu', `<p>Bulutta <b>${esc(when)}</b> tarihli veri var (${rem.state.logs.length} çalışma kaydı). Bu cihazda ${state.logs.length} kayıt var.</p><p class="m" style="color:var(--mute)">Hangisi kullanılsın? Seçilmeyen veri bu cihazın yerel yedeklerine konur.</p>`, [
+        { label: 'Bu cihazdakini buluta yaz', fn: async () => { closeModal(); snapshot(true, JSON.stringify(rem.state)); try { await Sync.writeRemote(); toast('Bu cihazdaki veri buluta yazıldı'); } catch (e) { toast('Yazılamadı: ' + e.message); } render(); } },
+        { label: 'Buluttakini kullan', cls: 'pri', fn: () => { closeModal(); snapshot(true); Sync.adopt(rem); Sync.writeRemote().catch(() => {}); toast('Buluttaki veri alındı'); } }]);
+    } catch (e) {
+      Sync.disconnect();
+      toast(e.status === 401 ? 'Token geçersiz' : e.status === 403 || e.status === 404 ? 'Token\'da "gist" izni yok' : 'Bağlanılamadı: internet bağlantısını kontrol et');
+      render();
+    }
+  },
+  syncNow: () => Sync.syncNow(true),
+  syncOff: () => confirmBox('Bağlantıyı kes', 'Bu cihaz artık eşitlenmeyecek. Veriler bu cihazda ve bulutta durmaya devam eder. Token bu cihazdan silinir.', 'Bağlantıyı kes', () => { Sync.disconnect(); render(); renderNav(); toast('Eşitleme kapatıldı'); }, true),
   nav: d => { view = d.v; openSrc = null; render(); $('#main').focus(); window.scrollTo(0, 0); },
   closeModal, modalBtn: d => { const b = modalActions[+d.i]; if (b) b.fn(); },
   timer: d => {
@@ -566,7 +723,7 @@ const A = {
     { label: 'Kaynağı sil', cls: 'danger', fn: () => confirmBox('Kaynağı sil', `"${esc(src.name)}" ve ${src.units.length} konusu silinsin mi?`, 'Sil', () => {
       const ids = new Set(src.units.map(u => u.id)); state.sources = state.sources.filter(s => s !== src); state.reviews = state.reviews.filter(r => !ids.has(r.unitId));
       state.targets = state.targets.filter(t => t.srcId !== src.id); delete state.speed[src.id]; openSrc = null; afterDataChange('Kaynak silindi'); }, true) },
-    { label: 'Kaydet', cls: 'pri', fn: () => { const v = readSourceForm(); if (!v) return; Object.assign(src, v); closeModal(); afterDataChange('Kaynak güncellendi'); } }]); },
+    { label: 'Kaydet', cls: 'pri', fn: () => { const v = readSourceForm(src); if (!v) return; Object.assign(src, v); closeModal(); afterDataChange('Kaynak güncellendi'); } }]); },
   addUnit: d => { const src = state.sources.find(s => s.id === d.id); modal('Yeni konu · ' + src.name, unitForm(src), [{ label: 'Vazgeç', fn: closeModal }, { label: 'Ekle', cls: 'pri', fn: () => { if (saveUnit(src, null)) { closeModal(); afterDataChange('Konu eklendi'); } } }]); },
   clearTarget: d => { state.targets = state.targets.filter(t => t.srcId !== d.id); afterDataChange('Genel hedefe dönüldü'); },
   addSubjTarget: () => { const s = val('st_sub'), dt = val('st_date'); if (!dt) return toast('Tarih seç'); state.targets = state.targets.filter(t => !(t.subject === s && !t.srcId)); state.targets.push({ subject: s, date: dt }); afterDataChange('Ders hedefi eklendi'); },
@@ -583,12 +740,17 @@ const A = {
     if (ints.length !== 5 || ints.some((x, i) => i && x <= ints[i - 1])) return toast('Tekrar günleri artan 5 sayı olmalı (örn. 1, 3, 7, 14, 30)');
     const days = [0, 1, 2].map(i => val('dd' + i)).filter(x => x !== '').map(Number);
     if (new Set(days).size !== days.length) return toast('Deneme günleri birbirinden farklı olmalı');
+    const tytT = val('st_tyt'), aytS = val('st_ayts');
+    if (tytT && tytT > exam) return toast('TYT hedefi sınav tarihinden sonra olamaz');
+    if (aytS && aytS >= exam) return toast('AYT başlangıcı sınavdan önce olmalı');
     S.examDate = exam; S.examDateConfirmed = $('#st_examok').checked; S.targetDate = target;
+    if (tytT) S.examTarget.TYT = tytT; else delete S.examTarget.TYT;
+    if (aytS) S.examStart.AYT = aytS; else delete S.examStart.AYT;
     for (let w = 0; w < 7; w++) S.cap[w] = Math.max(0, Math.round(n('cap' + w, S.cap[w])));
     S.focus = clampN(n('st_focus', 90), 30, 100) / 100;
     S.maxSubjects = clampN(Math.round(n('st_maxsub', 4)), 1, 8); S.maxSources = clampN(Math.round(n('st_maxsrc', 4)), 1, 10);
     S.maxPerSubject = Math.max(30, n('st_maxper', 150)); S.minBlock = Math.max(10, n('st_minb', 40)); S.maxBlock = Math.max(S.minBlock, n('st_maxb', 120));
-    S.reviewShare = clampN(n('st_rshare', 40), 10, 80) / 100; S.intervals = ints;
+    S.reviewShare = clampN(n('st_rshare', 30), 10, 80) / 100; S.reviewMin = clampN(Math.round(n('st_rmin', 3)), 1, 30); S.intervals = ints;
     [9, 10, 11, 12, 1, 2, 3, 4, 5, 6].forEach(m => { const v = clampN(Math.round(n('dm' + m, 0)), 0, 3); if (v) S.deneme.perMonth[m] = v; else delete S.deneme.perMonth[m]; });
     S.deneme.days = days; S.deneme.tyt = Math.max(30, n('d_tyt', 165)); S.deneme.ayt = Math.max(30, n('d_ayt', 180)); S.deneme.analysis = Math.max(0, n('d_an', 45));
     afterDataChange('Ayarlar kaydedildi, plan yeniden hesaplandı');
@@ -597,7 +759,7 @@ const A = {
   importData: () => { const f = $('#importFile'); f.value = ''; f.click(); },
   restoreSnap: d => { const s = snapshots()[+d.i]; if (s) importText(s.data); },
   resetAll: () => confirmBox('Bütün verileri sıfırla', 'Bütün ilerleme, kayıtlar ve ayarlar silinip başlangıç kaynak verisine dönülecek. Önce yedek almanı öneririz.', 'Sıfırla', () => {
-    snapshot(); state = E.initState(window.YKSData.seedSources(), today()); E.ensureToday(state, today()); save(); view = 'today'; render(); toast('Sıfırlandı');
+    snapshot(); state = migrate(E.initState(window.YKSData.seedSources(), today(), window.YKSData.REVIEW_MAP)); E.ensureToday(state, today()); save(); view = 'today'; render(); toast('Sıfırlandı');
   }, true),
   install: async () => { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; render(); },
 };
@@ -611,7 +773,7 @@ const CH = {
 function boot() {
   state = load();
   const closed = E.ensureToday(state, today());
-  save(); snapshot();
+  save(false); snapshot();
   document.addEventListener('click', e => {
     const el = e.target.closest('[data-act]'); if (!el) return;
     if (el.tagName === 'SUMMARY') return;
@@ -624,13 +786,16 @@ function boot() {
   $('#importFile').addEventListener('change', e => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => importText(r.result); r.readAsText(f); });
   setInterval(() => { document.querySelectorAll('[data-timer]').forEach(el => { const t = (state.days[today()] || { tasks: [] }).tasks.find(x => x.id === el.dataset.timer); if (t && elapsed(t)) el.textContent = clock(elapsed(t)); }); }, 1000);
   let lastDay = today();
-  const dayCheck = () => { if (today() !== lastDay) { lastDay = today(); stopTimer(); E.ensureToday(state, today()); save(); snapshot(); render(); toast('Yeni gün: plan hazırlandı'); } };
-  setInterval(dayCheck, 30000); document.addEventListener('visibilitychange', () => { if (!document.hidden) dayCheck(); });
+  const dayCheck = () => { if (today() !== lastDay) { lastDay = today(); stopTimer(); E.ensureToday(state, today()); save(false); snapshot(); render(); toast('Yeni gün: plan hazırlandı'); } };
+  setInterval(dayCheck, 30000); document.addEventListener('visibilitychange', () => { if (!document.hidden) { dayCheck(); Sync.syncNow(false); } });
+  setInterval(() => { if (!document.hidden) Sync.syncNow(false); }, 60000);
+  window.addEventListener('online', () => Sync.syncNow(false));
+  setTimeout(() => Sync.syncNow(false), 800);
   window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (view === 'settings') render(); });
   render();
   if (closed.length) toast(`${closed.length} kapatılmamış gün otomatik kapatıldı; yapılmayanlar yeniden planlandı`);
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
-  window.__yks = { get state() { return state; }, E, A, render, save };
+  window.__yks = { get state() { return state; }, E, A, render, save, Sync };
 }
 boot();
 })();

@@ -666,6 +666,40 @@ function parse() {
   return sources;
 }
 
-const api = { seedSources: parse };
+/* TYT Matematik (Orijinal) konularının tekrarı Acil Matematik'in aynı konusundan yapılır.
+   Eşi olmayan konular (ÖSYM bölümleri, Polinomlar, 2. Dereceden Denklemler) kendi kitabından tekrar edilir. */
+const REVIEW_MAP = {
+  reviewSource: 'acil', from: ['tytmat'], version: 1,
+  map: {
+    'Temel Kavramlar': ['Sayı Kümeleri', 'Pozitif ve Negatif Sayılar', 'En Küçük ve En Büyük Değer'],
+    'Tek ve Çift Sayılar': ['Tek Çift Sayılar'],
+    'Basamak Kavramı': ['Basamak Kavramı'],
+    'Özel Sayı Tanımlama': ['İşlem Yeteneği'],
+    'Ardışık Sayılar': ['Ardışık Sayılar'],
+    'Faktöriyel, Asal ve Aralarında Asal Sayılar': ['Faktöriyel', 'Asal Sayılar'],
+    'Bölme ve Bölünebilme': ['Bölme İşlemi', 'Bölünebilme Kuralları'],
+    'EBOB-EKOK': ['EBOB-EKOK'],
+    'Rasyonel Sayılar': ['Rasyonel Sayılar', 'Ondalık Sayılar'],
+    'Birinci Dereceden Denklem ve Eşitsizlikler': ['Birinci Dereceden Denklemler'],
+    'Basit Eşitsizlikler': ['Basit Eşitsizlik'],
+    'Mutlak Değer': ['Mutlak Değer'],
+    'Üslü Sayılar': ['Üslü Sayılar'],
+    'Köklü Sayılar': ['Köklü Sayılar'],
+    'Çarpanlara Ayırma': ['Çarpanlara Ayırma'],
+    'Oran-Orantı': ['Oran-Orantı'],
+    'Sayı Problemleri': ['Problemler'], 'Kesir Problemleri': ['Problemler'], 'Yaş Problemleri': ['Problemler'],
+    'İşçi Problemleri': ['Problemler'], 'Hareket Problemleri': ['Problemler'], 'Yüzde-Kâr-Zarar': ['Problemler'],
+    'Karışım Problemleri': ['Problemler'], 'Grafik Problemleri': ['Problemler'], 'Periyodik Durumlar': ['Problemler'],
+    'Sayısal ve Sözel Mantık': ['Problemler'], 'Problem Denemeleri': ['Problemler'],
+    'Permütasyon': ['Permütasyon'], 'Kombinasyon': ['Kombinasyon'],
+    'Binom': ['Binom-Olasılık'], 'Olasılık': ['Binom-Olasılık'],
+    'İstatistik': ['Grafikler-İstatistik'],
+    'Mantık': ['Mantık'],
+    'Kümeler ve Kartezyen Çarpım': ['Kümeler', 'Kartezyen Çarpım'],
+    'Fonksiyon': ['Fonksiyon'],
+  },
+};
+
+const api = { seedSources: parse, REVIEW_MAP };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.YKSData = api;
 })(typeof window !== 'undefined' ? window : globalThis);

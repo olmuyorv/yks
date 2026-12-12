@@ -651,6 +651,9 @@ const CH = {
 
 /* ---------- başlatma ---------- */
 function boot() {
+  // Dosyalar aynı sürümden mi? (GitHub'a eksik yükleme boş sayfaya yol açmasın)
+  const need = ['applyReviewMap', 'startFor', 'viaChunk', 'simulate', 'replanToday'].filter(k => typeof E[k] !== 'function');
+  if (need.length || !window.YKSData.REVIEW_MAP) throw new Error((need.length ? 'engine.js' : 'data.js') + ' eski sürüm – en son gönderilen haliyle yeniden yükle');
   state = load();
   const closed = E.ensureToday(state, today());
   save(false); snapshot();

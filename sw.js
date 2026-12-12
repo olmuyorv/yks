@@ -1,5 +1,5 @@
 ﻿/* Çevrimdışı çalışma: uygulama kabuğunu önbellekler. Sürüm değişince eski önbellek silinir. */
-const CACHE = 'yks-asistan-v6';
+const CACHE = 'yks-asistan-v7';
 const FILES = ['./', 'index.html', 'styles.css', 'data.js', 'engine.js', 'app.js', 'manifest.webmanifest', 'icon.svg'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });

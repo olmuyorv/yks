@@ -457,14 +457,18 @@ function vCoach() {
   return `<div class="coach">
     <section class="chat card">
       <header class="chat-h"><span class="av big">${per.emoji}</span><div class="grow"><b>${esc(c.persona === 'ozel' && c.custom.trim() ? c.custom.trim().slice(0, 40) : per.name)}</b><span class="m">${esc(TOPICS[c.topic])}${c.subject ? ' · ' + esc(c.subject) : ''}</span></div>
-        <button class="ibtn" data-act="clearChat" title="Sohbeti temizle" aria-label="Sohbeti temizle">${ic('trash', 18)}</button></header>
+        <details class="kebab"><summary class="ibtn" aria-label="Menü" title="Menü">${ic('more', 20)}</summary><div class="menu">
+          <button data-act="coachSettings">${ic('settings', 18)} Ayarlar</button>
+          <button data-act="clearChat" class="danger">${ic('trash', 18)} Mesajları sil</button></div></details></header>
       <div class="chat-log" id="chatLog">${msgs || `<div class="empty">Merhaba! Ne konuşmak istersin? Aşağıya yaz; örneğin "bana moral ver", "eksiklerim neler?" ya da "bugün ne çalışayım?"</div>`}</div>
       <div class="composer"><textarea id="chatIn" rows="1" placeholder="Mesajını yaz…" title="Enter gönderir, Shift+Enter alt satır" data-input="chatDraft">${esc(coachDraft)}</textarea>
         ${coachBusy ? `<button class="btn" data-act="stopChat">Durdur</button>` : `<button class="btn pri send" data-act="sendChat" aria-label="Gönder">${ic('send', 18)}</button>`}</div>
-    </section>
-    <aside class="coach-side ${c.sideOpen ? 'open' : ''}">
-      <button class="side-bar" data-act="toggleSide" aria-expanded="${c.sideOpen ? 'true' : 'false'}">${ic('settings', 18)}<span class="grow"><b>Koç ayarları</b><span class="m">${esc(c.persona === 'ozel' && c.custom.trim() ? c.custom.trim().slice(0, 24) : per.name)} · ${esc(TOPICS[c.topic])} · ${esc(c.model)}</span></span><span class="chev">${ic('chev', 18)}</span></button>
-      <div class="side-body">
+    </section></div>`;
+}
+/* Koç ayarları: sağ üstteki ⋮ menüsünden açılan pencere */
+function coachSettingsHtml() {
+  const c = coachLoad();
+  return `<div class="coach-set">
       <div class="card"><h2 class="card-h">Kiminle konuşuyorsun?</h2><div class="personas">${Object.entries(PERSONAS).map(([k, p]) => `<button class="persona ${c.persona === k ? 'on' : ''}" data-act="persona" data-v="${k}"><span>${p.emoji}</span><b>${p.name}</b><small>${p.desc}</small></button>`).join('')}</div>
         ${c.persona === 'ozel' ? `<label class="f" style="margin-top:10px">Karakteri tarif et<textarea id="g_custom" rows="2" data-change="coachCustom" placeholder="örn. Esprili bir fizik hocası, futbol benzetmeleri yapar">${esc(c.custom)}</textarea></label>` : ''}</div>
       <div class="card"><h2 class="card-h">Ne hakkında?</h2>
@@ -476,9 +480,9 @@ function vCoach() {
       <div class="card"><h2 class="card-h">Bağlantı</h2>
         <label class="f">Model<div class="row"><select class="grow" data-change="coachModel">${[...new Set([c.model].concat(modelList || ['gemini-flash-latest', 'gemini-pro-latest']))].map(m => `<option ${m === c.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><button class="ibtn" data-act="loadModels" title="Modelleri getir" aria-label="Modelleri getir">${ic('refresh', 18)}</button></div></label>
         <button class="btn sm danger" data-act="removeKey" style="margin-top:8px">API anahtarını sil</button></div>
-      </div>
-    </aside></div>`;
+</div>`;
 }
+function refreshCoachSettings() { const b = $('#modal-body'); if (b && !$('#modal').hidden && b.querySelector('.coach-set')) b.innerHTML = coachSettingsHtml(); }
 async function gemini(path, body, signal) {
   const url = `https://generativelanguage.googleapis.com/v1beta/${path}${path.includes('?') ? '&' : '?'}key=${encodeURIComponent(gkey())}`;
   const r = await fetch(url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal } : { signal });
@@ -494,7 +498,7 @@ async function loadModels(silent) {
     const j = await (await gemini('models?pageSize=200')).json();
     modelList = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent') && /gemini/.test(m.name) && !/embedding|image|tts|audio|live/i.test(m.name)).map(m => m.name.replace('models/', ''));
     const c = coachLoad(); if (modelList.length && !modelList.includes(c.model) && !/latest$/.test(c.model)) { c.model = modelList.find(m => /flash/.test(m)) || modelList[0]; coachSave(); }
-    if (!silent) toast(`${modelList.length} model bulundu`); if (view === 'coach') render();
+    if (!silent) toast(`${modelList.length} model bulundu`); if (view === 'coach') { render(); refreshCoachSettings(); }
   } catch (e) { if (!silent) toast('Modeller alınamadı: ' + e.message); }
 }
 /* Tek bir akış isteği: metni parça parça ekrana yazar; bitiş nedenini (finishReason) döndürür. */
@@ -1051,19 +1055,19 @@ Object.assign(A, {
   saveKey: () => { const k = val('g_key').trim(); if (k.length < 20) return toast('Geçerli bir API anahtarı yapıştır'); localStorage.setItem(GKEY, k); render(); toast('Anahtar kaydedildi'); loadModels(true); },
   removeKey: () => confirmBox('API anahtarını sil', 'Anahtar bu cihazdan silinsin mi? Sohbet geçmişi kalır.', 'Sil', () => { localStorage.removeItem(GKEY); modelList = null; render(); }, true),
   loadModels: () => loadModels(false),
-  persona: d => { coachLoad().persona = d.v; coachSave(); render(); },
+  persona: d => { coachLoad().persona = d.v; coachSave(); render(); refreshCoachSettings(); },
   quick: d => sendChat(QUICK[+d.i][1]),
   sendChat: () => { const el = $('#chatIn'); sendChat(el ? el.value : coachDraft); },
-  toggleSide: () => { const c = coachLoad(); c.sideOpen = !c.sideOpen; coachSave(); render(); const sb = $('.side-bar'); if (c.sideOpen && sb) sb.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
+  coachSettings: () => modal('Koç ayarları', coachSettingsHtml(), [{ label: 'Tamam', cls: 'pri', fn: closeModal }]),
   contChat: () => sendChat('', true),
   stopChat: () => { if (coachCtl) coachCtl.abort(); },
   clearChat: () => confirmBox('Sohbeti temizle', 'Bütün mesajlar silinsin mi?', 'Temizle', () => { coachLoad().msgs = []; coachSave(); render(); }, true),
   showContext: () => modal('Koçun gördüğü özet', `<p class="m">Her mesajda güncel hâli gönderilir.</p><pre class="ctx">${esc(coachContext())}</pre>`, [{ label: 'Kapat', fn: closeModal }]),
 });
 Object.assign(CH, {
-  coachTopic: el => { coachLoad().topic = el.value; coachSave(); render(); },
-  coachSubject: el => { coachLoad().subject = el.value; coachSave(); render(); },
-  coachCustom: el => { coachLoad().custom = el.value; coachSave(); render(); },
+  coachTopic: el => { coachLoad().topic = el.value; coachSave(); render(); refreshCoachSettings(); },
+  coachSubject: el => { coachLoad().subject = el.value; coachSave(); render(); refreshCoachSettings(); },
+  coachCustom: el => { coachLoad().custom = el.value; coachSave(); render(); refreshCoachSettings(); },
   coachShare: el => { coachLoad().share = el.checked; coachSave(); },
   coachModel: el => { coachLoad().model = el.value; coachSave(); },
   prefName: el => { prefs().name = el.value.trim(); save(); render(); toast('Kaydedildi'); },
@@ -1099,6 +1103,7 @@ function boot() {
     if (e.key === 'Enter' && !e.shiftKey && e.target.id === 'chatIn') { e.preventDefault(); A.sendChat(); }
   });
   setInterval(tickFocus, 500);
+  document.addEventListener('click', e => { document.querySelectorAll('details.kebab[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('.menu button')) d.open = false; }); }, true);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => renderNav());
   if (gkey()) loadModels(true);
   $('#importFile').addEventListener('change', e => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => importText(r.result); r.readAsText(f); });

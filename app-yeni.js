@@ -238,6 +238,7 @@ function render() {
   renderNav();
   const fn = { today: vToday, calendar: vCalendar, topics: vTopics, sources: vSources, targets: vTargets, stats: vStats, settings: vSettings, coach: vCoach, notebook: vNotebook }[view] || vToday;
   $('#main').innerHTML = `<div class="view v-${view}">${fn()}</div>`;
+  const lock = view === 'coach' && !!gkey(); document.documentElement.classList.toggle('no-scroll', lock); if (lock) window.scrollTo(0, 0);
   if (view === 'topics') { const q = $('#fq'); if (q && filters._focus) { filters._focus = false; q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }
   if (view === 'coach') { const m = $('#chatLog'); if (m) m.scrollTop = m.scrollHeight; }
 }

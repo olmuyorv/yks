@@ -462,7 +462,9 @@ function vCoach() {
       <div class="composer"><textarea id="chatIn" rows="1" placeholder="Mesajını yaz…" title="Enter gönderir, Shift+Enter alt satır" data-input="chatDraft">${esc(coachDraft)}</textarea>
         ${coachBusy ? `<button class="btn" data-act="stopChat">Durdur</button>` : `<button class="btn pri send" data-act="sendChat" aria-label="Gönder">${ic('send', 18)}</button>`}</div>
     </section>
-    <aside class="coach-side">
+    <aside class="coach-side ${c.sideOpen ? 'open' : ''}">
+      <button class="side-bar" data-act="toggleSide" aria-expanded="${c.sideOpen ? 'true' : 'false'}">${ic('settings', 18)}<span class="grow"><b>Koç ayarları</b><span class="m">${esc(c.persona === 'ozel' && c.custom.trim() ? c.custom.trim().slice(0, 24) : per.name)} · ${esc(TOPICS[c.topic])} · ${esc(c.model)}</span></span><span class="chev">${ic('chev', 18)}</span></button>
+      <div class="side-body">
       <div class="card"><h2 class="card-h">Kiminle konuşuyorsun?</h2><div class="personas">${Object.entries(PERSONAS).map(([k, p]) => `<button class="persona ${c.persona === k ? 'on' : ''}" data-act="persona" data-v="${k}"><span>${p.emoji}</span><b>${p.name}</b><small>${p.desc}</small></button>`).join('')}</div>
         ${c.persona === 'ozel' ? `<label class="f" style="margin-top:10px">Karakteri tarif et<textarea id="g_custom" rows="2" data-change="coachCustom" placeholder="örn. Esprili bir fizik hocası, futbol benzetmeleri yapar">${esc(c.custom)}</textarea></label>` : ''}</div>
       <div class="card"><h2 class="card-h">Ne hakkında?</h2>
@@ -474,6 +476,7 @@ function vCoach() {
       <div class="card"><h2 class="card-h">Bağlantı</h2>
         <label class="f">Model<div class="row"><select class="grow" data-change="coachModel">${[...new Set([c.model].concat(modelList || ['gemini-flash-latest', 'gemini-pro-latest']))].map(m => `<option ${m === c.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><button class="ibtn" data-act="loadModels" title="Modelleri getir" aria-label="Modelleri getir">${ic('refresh', 18)}</button></div></label>
         <button class="btn sm danger" data-act="removeKey" style="margin-top:8px">API anahtarını sil</button></div>
+      </div>
     </aside></div>`;
 }
 async function gemini(path, body, signal) {
@@ -1051,6 +1054,7 @@ Object.assign(A, {
   persona: d => { coachLoad().persona = d.v; coachSave(); render(); },
   quick: d => sendChat(QUICK[+d.i][1]),
   sendChat: () => { const el = $('#chatIn'); sendChat(el ? el.value : coachDraft); },
+  toggleSide: () => { const c = coachLoad(); c.sideOpen = !c.sideOpen; coachSave(); render(); const sb = $('.side-bar'); if (c.sideOpen && sb) sb.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
   contChat: () => sendChat('', true),
   stopChat: () => { if (coachCtl) coachCtl.abort(); },
   clearChat: () => confirmBox('Sohbeti temizle', 'Bütün mesajlar silinsin mi?', 'Temizle', () => { coachLoad().msgs = []; coachSave(); render(); }, true),

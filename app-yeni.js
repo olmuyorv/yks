@@ -458,9 +458,8 @@ function vCoach() {
     <section class="chat card">
       <header class="chat-h"><span class="av big">${per.emoji}</span><div class="grow"><b>${esc(c.persona === 'ozel' && c.custom.trim() ? c.custom.trim().slice(0, 40) : per.name)}</b><span class="m">${esc(TOPICS[c.topic])}${c.subject ? ' · ' + esc(c.subject) : ''}</span></div>
         <button class="ibtn" data-act="clearChat" title="Sohbeti temizle" aria-label="Sohbeti temizle">${ic('trash', 18)}</button></header>
-      <div class="chat-log" id="chatLog">${msgs || `<div class="empty">Merhaba! Ne konuşmak istersin? Aşağıdaki kısayollardan birini seçebilir ya da yazabilirsin.</div>`}</div>
-      <div class="quick">${QUICK.map(([l], i) => `<button class="chip-btn" data-act="quick" data-i="${i}" ${coachBusy ? 'disabled' : ''}>${l}</button>`).join('')}</div>
-      <div class="composer"><textarea id="chatIn" rows="1" placeholder="Mesajını yaz… (Enter gönderir, Shift+Enter alt satır)" data-input="chatDraft">${esc(coachDraft)}</textarea>
+      <div class="chat-log" id="chatLog">${msgs || `<div class="empty">Merhaba! Ne konuşmak istersin? Aşağıya yaz; örneğin "bana moral ver", "eksiklerim neler?" ya da "bugün ne çalışayım?"</div>`}</div>
+      <div class="composer"><textarea id="chatIn" rows="1" placeholder="Mesajını yaz…" title="Enter gönderir, Shift+Enter alt satır" data-input="chatDraft">${esc(coachDraft)}</textarea>
         ${coachBusy ? `<button class="btn" data-act="stopChat">Durdur</button>` : `<button class="btn pri send" data-act="sendChat" aria-label="Gönder">${ic('send', 18)}</button>`}</div>
     </section>
     <aside class="coach-side">
